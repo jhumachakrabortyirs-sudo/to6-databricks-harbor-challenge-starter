@@ -193,7 +193,70 @@ print("Shapes:", X_train.shape, X_holdout.shape, X_new.shape)
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Outcome 3: train and record two candidates
+# Outcome 3: train and record two candidates (rules 5 and 6)
+import mlflow
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, roc_auc_score
+from mlflow.models import infer_signature
+
+mlflow.set_experiment(EXPERIMENT)
+
+# ── Candidate 1: Logistic Regression (with scaling) ─────────────────────────
+pipe_lr = Pipeline([
+    ("scaler", StandardScaler()),
+    ("clf", LogisticRegression(max_iter=1000, random_state=42)),
+])
+pipe_lr.fit(X_train, y_train)
+
+y_pred_lr = pipe_lr.predict(X_holdout)
+y_prob_lr = pipe_lr.predict_proba(X_holdout)[:, 1]
+
+lr_metrics = {
+    "accuracy": accuracy_score(y_holdout, y_pred_lr),
+    "f1": f1_score(y_holdout, y_pred_lr, zero_division=0),
+    "roc_auc": roc_auc_score(y_holdout, y_prob_lr),
+}
+print("Logistic Regression holdout metrics:", {k: round(v, 4) for k, v in lr_metrics.items()})
+assert lr_metrics["accuracy"] > BASELINE_ACCURACY, "Candidate 1 does not beat baseline"
+
+sig_lr = infer_signature(X_train.head(100), pipe_lr.predict(X_train.head(100)))
+with mlflow.start_run(run_name="logistic_regression") as run_lr:
+    mlflow.log_params({"model_type": "LogisticRegression", "scaler": "StandardScaler", "max_iter": 1000})
+    mlflow.log_metrics(lr_metrics)
+    mlflow.sklearn.log_model(pipe_lr, "model", signature=sig_lr, input_example=X_train.head(3))
+
+run_id_lr = run_lr.info.run_id
+print(f"Candidate 1 run_id: {run_id_lr}")
+
+# ── Candidate 2: Decision Tree ───────────────────────────────────────────────
+tree_clf = DecisionTreeClassifier(max_depth=6, min_samples_leaf=20, random_state=42)
+tree_clf.fit(X_train, y_train)
+
+y_pred_tree = tree_clf.predict(X_holdout)
+y_prob_tree = tree_clf.predict_proba(X_holdout)[:, 1]
+
+tree_metrics = {
+    "accuracy": accuracy_score(y_holdout, y_pred_tree),
+    "f1": f1_score(y_holdout, y_pred_tree, zero_division=0),
+    "roc_auc": roc_auc_score(y_holdout, y_prob_tree),
+}
+print("Decision Tree holdout metrics:", {k: round(v, 4) for k, v in tree_metrics.items()})
+assert tree_metrics["accuracy"] > BASELINE_ACCURACY, "Candidate 2 does not beat baseline"
+
+sig_tree = infer_signature(X_train.head(100), tree_clf.predict(X_train.head(100)))
+with mlflow.start_run(run_name="decision_tree") as run_tree:
+    mlflow.log_params({"model_type": "DecisionTreeClassifier", "max_depth": 6, "min_samples_leaf": 20})
+    mlflow.log_metrics(tree_metrics)
+    mlflow.sklearn.log_model(tree_clf, "model", signature=sig_tree, input_example=X_train.head(3))
+
+run_id_tree = run_tree.info.run_id
+print(f"Candidate 2 run_id: {run_id_tree}")
+
+# runs.csv is exported in section 4, after each run's final-flag metrics are logged.
 
 # COMMAND ----------
 
@@ -220,13 +283,149 @@ def export_candidate_runs(first_run_id, second_run_id):
 
 # COMMAND ----------
 
+# DBTITLE 1,Outcome 3: compare the candidates from the runs
+# Outcome 3: compare the two candidates from what their MLflow runs recorded, beside the baseline.
+run_comparison = []
+for rid in (run_id_lr, run_id_tree):
+    r = mlflow.get_run(rid)
+    assert r.info.status == "FINISHED"
+    run_comparison.append({
+        "run_name": r.data.tags.get("mlflow.runName"), "run_id": rid,
+        "model_type": r.data.params.get("model_type"),
+        "accuracy": r.data.metrics["accuracy"], "baseline_accuracy": BASELINE_ACCURACY,
+        "beats_baseline": r.data.metrics["accuracy"] > BASELINE_ACCURACY,
+        "roc_auc": r.data.metrics["roc_auc"], "f1": r.data.metrics["f1"],
+    })
+run_comparison = pd.DataFrame(run_comparison)
+assert run_comparison["model_type"].nunique() == 2 and run_comparison["run_name"].is_unique
+display(run_comparison)
+print("Read back from MLflow. Accuracy and F1 are at the 0.5 score; the capacity-list counts are compared in section 4.")
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## 4. Set the group's list
 # MAGIC See CHALLENGE.md, outcome 4, and rule 7.
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Outcome 4: confusion counts, threshold, candidate and 2024 list
+# Outcome 4: set the group's list (rule 7: 4 returns for every 100 scored)
+import math
+import time
+from mlflow.tracking import MlflowClient
+from mlflow.entities import Metric, Param
+
+CAPACITY_PER_100 = 4
+TIE_RULE = "score descending, then return_id ascending"
+
+
+def capacity_select(return_ids, scores, k=None):
+    """Order by score (desc), break ties by return_id (asc), flag the first k (k = capacity)."""
+    d = pd.DataFrame({"return_id": np.asarray(return_ids), "change_score": np.asarray(scores, dtype=float)})
+    d = d.sort_values(["change_score", "return_id"], ascending=[False, True], kind="mergesort").reset_index(drop=True)
+    capacity = math.floor(len(d) * CAPACITY_PER_100 / 100)
+    k = capacity if k is None else k
+    assert 0 < k <= capacity, "the list never holds more returns than the capacity"
+    cutoff = float(d["change_score"].iloc[capacity - 1])  # capacity threshold, always calculated
+    d["selected"] = (d.index < k).astype(int)
+    check = {"batch_size": len(d), "capacity": capacity, "capacity_cutoff": cutoff,
+             "above_cutoff": int((d["change_score"] > cutoff).sum()),
+             "equal_cutoff": int((d["change_score"] == cutoff).sum()),
+             "flagged": int(d["selected"].sum())}
+    return d, check
+
+
+def confusion(selected, actual):
+    s, a = np.asarray(selected), np.asarray(actual)
+    tp, fp = int(((s == 1) & (a == 1)).sum()), int(((s == 1) & (a == 0)).sum())
+    fn, tn = int(((s == 0) & (a == 1)).sum()), int(((s == 0) & (a == 0)).sum())
+    return {"tn": tn, "fp": fp, "fn": fn, "tp": tp,
+            "precision": tp / (tp + fp) if tp + fp else 0.0, "recall": tp / (tp + fn) if tp + fn else 0.0}
+
+
+candidates = {
+    "logistic_regression": {"run_id": run_id_lr, "model": pipe_lr, "holdout_scores": y_prob_lr},
+    "decision_tree": {"run_id": run_id_tree, "model": tree_clf, "holdout_scores": y_prob_tree},
+}
+y_by_id = dict(zip(holdout_df["return_id"], y_holdout))
+
+# 1. Each candidate on the eligible 2023 returns, at full capacity and at stricter cutoffs.
+rows, checks, strict_rows, holdout_exports = [], [], [], []
+for name, c in candidates.items():
+    ranked, chk = capacity_select(holdout_df["return_id"], c["holdout_scores"])
+    ranked["actual_change"] = ranked["return_id"].map(y_by_id).astype(int)
+    m = confusion(ranked["selected"], ranked["actual_change"])
+    c.update(ranked_holdout=ranked, holdout_metrics=m)
+    rows.append({"candidate": name, **m})
+    checks.append({"batch": f"2023 holdout: {name}", **chk})
+    holdout_exports.append(ranked.assign(run_id=c["run_id"]))
+    for k in (10, 20, 30, chk["capacity"]):
+        r, _ = capacity_select(holdout_df["return_id"], c["holdout_scores"], k)
+        strict_rows.append({"candidate": name, "flagged": k,
+                            **confusion(r["selected"], r["return_id"].map(y_by_id))})
+
+holdout_results = pd.DataFrame(rows)
+print("Eligible 2023 returns at capacity (positive = closed with change):")
+display(holdout_results)
+print("How a stricter (shorter) list changes the errors on 2023:")
+display(pd.DataFrame(strict_rows))
+
+# 2. Which error costs more for Harbor, and the threshold it sets.
+COST_SENTENCE = (
+    "For Harbor a missed change (false negative) costs more: the group already staffs examiners for "
+    "4 returns in 100, so a slot left empty saves no examiner hours, while every changed return nobody "
+    "opens leaves the tax as filed and is counted as missed in the director's yearly report. "
+    "So the list uses the full capacity, and among candidates we pick the one that finds the most changes in it, "
+    "which at a fixed list length also means the fewest no-change examinations."
+)
+print(COST_SENTENCE)
+
+# 3. Choose the candidate: most true positives at capacity; on a tie, the one whose capacity cut
+#    falls on fewer tied scores, so fewer of its picks depend on the arbitrary tie rule.
+ties_at_cut = {c["batch"].split(": ")[1]: c["equal_cutoff"] for c in checks}
+chosen_name = max(candidates, key=lambda n: (candidates[n]["holdout_metrics"]["tp"], -ties_at_cut[n]))
+chosen = candidates[chosen_name]
+print(f"Chosen candidate: {chosen_name} (run {chosen['run_id']}); ties at 2023 cut: {ties_at_cut}")
+
+# 4. Score 2024 with the chosen candidate (trained on 2020-2022 only) and give the group its list.
+new_scores = chosen["model"].predict_proba(X_new)[:, 1]
+new_list, new_chk = capacity_select(new_all["return_id"], new_scores)
+checks.append({"batch": f"2024 new: {chosen_name}", **new_chk})
+check_table = pd.DataFrame(checks)
+display(check_table)
+print(f"Tie rule: {TIE_RULE}. Returns tied at the cut beyond capacity are not listed; the group's "
+      "examination lead chooses between tied returns, and this notebook records return_id order as that choice.")
+display(new_list[new_list["selected"] == 1])
+
+# 5. Record the final-flag metrics on each run, then re-export the runs.
+client = MlflowClient()
+for name, c in candidates.items():
+    m = c["holdout_metrics"]
+    client.log_batch(c["run_id"],
+                     metrics=[Metric(k, float(v), int(time.time() * 1000), 1) for k, v in m.items()],
+                     params=[Param("train_years", "2020-2022"), Param("holdout_year", "2023"),
+                             Param("measure", f"top {CAPACITY_PER_100} per 100 by change_score; tie {TIE_RULE}")])
+export_candidate_runs(run_id_lr, run_id_tree)
+
+# 6. Prediction exports, written from the arrays used above, at full precision.
+OUTPUTS.mkdir(exist_ok=True)
+holdout_pred = pd.concat(holdout_exports)[["run_id", "return_id", "change_score", "selected", "actual_change"]]
+holdout_pred.to_csv(OUTPUTS / "holdout_predictions.csv", index=False, float_format="%.17g")
+new_list[["return_id", "change_score", "selected"]].to_csv(OUTPUTS / "new_returns_list.csv", index=False, float_format="%.17g")
+
+# Checks: exports agree with the counts and metrics.
+back = pd.read_csv(OUTPUTS / "holdout_predictions.csv")
+runs_back = pd.read_csv(OUTPUTS / "runs.csv").set_index("run_id")
+for name, c in candidates.items():
+    b = back[back["run_id"] == c["run_id"]]
+    assert len(b) == len(holdout_df) and b["selected"].sum() == 40
+    assert confusion(b["selected"], b["actual_change"]) == c["holdout_metrics"]
+    for k, v in c["holdout_metrics"].items():
+        assert math.isclose(runs_back.loc[c["run_id"], f"metrics.{k}"], v), (name, k)
+nl = pd.read_csv(OUTPUTS / "new_returns_list.csv")
+assert len(nl) == 500 and nl["selected"].sum() == new_chk["capacity"] == 20
+print("Exports written and checked:", sorted(p.name for p in OUTPUTS.iterdir()))
 
 # COMMAND ----------
 
@@ -304,7 +503,34 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Outcome 5: top return explanation and groups A and B
+# Outcome 5: make the list defensible (rules 3 and 8)
+# 5a. What moved the score of the return at the top of the 2024 list.
+X_2024 = X_new.set_index(new_all["return_id"])
+top_return_id = new_list.loc[new_list["selected"] == 1, "return_id"].iloc[0]
+top_pushes = pushes(chosen["model"], X_train, X_2024.loc[[top_return_id], X_train.columns])
+print(f"Top return: {top_return_id}, change_score {new_list.loc[new_list['return_id'] == top_return_id, 'change_score'].iloc[0]:.4f}")
+display(top_pushes)
+print("Training medians for reference:", X_train.median().round(0).to_dict())
+
+# 5b. How much of group A's and B's eligible 2023 returns the chosen candidate's final flags take.
+#     synthetic_group is joined only here, after scoring; it is never a feature.
+assert "synthetic_group" not in FEATURES
+flags_2023 = chosen["ranked_holdout"].merge(holdout_df[["return_id", "synthetic_group"]], on="return_id", validate="1:1")
+assert len(flags_2023) == len(holdout_df) and flags_2023["selected"].sum() == 40
+group_rates = (flags_2023.groupby("synthetic_group")
+               .agg(eligible=("selected", "size"), selected=("selected", "sum"),
+                    actual_changes=("actual_change", "sum"))
+               .assign(selection_rate=lambda d: d["selected"] / d["eligible"],
+                       change_rate=lambda d: d["actual_changes"] / d["eligible"]))
+group_rates["selected_and_changed"] = (flags_2023[flags_2023["selected"] == 1]
+                                       .groupby("synthetic_group")["actual_change"].sum())
+assert group_rates["selected"].sum() == 40 and group_rates["eligible"].sum() == len(holdout_df)
+gap_pp = 100 * (group_rates["selection_rate"].max() - group_rates["selection_rate"].min())
+display(group_rates.reset_index())
+print(f"Selection-rate gap: {gap_pp:.2f} percentage points (higher rate minus lower). "
+      "The comparison alone cannot say what caused the difference.")
+group_rates.reset_index().to_csv(OUTPUTS / "group_rates_2023.csv", index=False)
 
 # COMMAND ----------
 
@@ -319,4 +545,46 @@ def pushes(model, X_train: pd.DataFrame, X_return: pd.DataFrame, *, change_label
 
 # COMMAND ----------
 
-# Your work here.
+# DBTITLE 1,Outcome 6: final checks and reproducibility record
+# Outcome 6: the technique choices are written in SUBMISSION.md. This cell checks the exports
+# from this execution and prints the facts needed under "Files and limits".
+import platform
+import sklearn
+
+runs_csv = pd.read_csv(OUTPUTS / "runs.csv")
+hold_csv = pd.read_csv(OUTPUTS / "holdout_predictions.csv")
+new_csv = pd.read_csv(OUTPUTS / "new_returns_list.csv")
+
+# runs.csv: exactly this execution's two runs, the required metrics, no user name or path.
+assert set(runs_csv["run_id"]) == {run_id_lr, run_id_tree} and runs_csv["run_name"].is_unique
+for m in ("tn", "fp", "fn", "tp", "precision", "recall"):
+    assert f"metrics.{m}" in runs_csv.columns, m
+assert not runs_csv.astype(str).apply(lambda col: col.str.contains(workspace_user, regex=False)).any().any()
+
+# holdout_predictions.csv: one row per eligible 2023 return per candidate, joined by run ID.
+assert list(hold_csv.columns) == ["run_id", "return_id", "change_score", "selected", "actual_change"]
+assert hold_csv.groupby("run_id").size().to_dict() == {run_id_lr: 1000, run_id_tree: 1000}
+assert set(hold_csv["selected"]) <= {0, 1} and set(hold_csv["actual_change"]) <= {0, 1}
+
+# new_returns_list.csv: 500 returns in score order with the tie rule; the chosen run's scores.
+assert list(new_csv.columns) == ["return_id", "change_score", "selected"] and len(new_csv) == 500
+expected_order = new_csv.sort_values(["change_score", "return_id"], ascending=[False, True], kind="mergesort")
+assert new_csv["return_id"].tolist() == expected_order["return_id"].tolist()
+assert np.allclose(new_csv.set_index("return_id").loc[new_all["return_id"], "change_score"].to_numpy(),
+                   chosen["model"].predict_proba(X_new)[:, 1], rtol=0, atol=1e-15)
+assert new_csv["selected"].sum() == 20 and new_csv["selected"].head(20).eq(1).all()
+assert new_csv.loc[0, "return_id"] == top_return_id
+
+display(baseline_check)
+display(check_table)
+reproduce = {
+    "closed_returns version": CLOSED_VERSION, "new_returns version": NEW_VERSION,
+    "python": platform.python_version(), "scikit-learn": sklearn.__version__,
+    "mlflow": mlflow.__version__, "shap": shap.__version__, "pandas": pd.__version__, "numpy": np.__version__,
+    "seeds": "random_state=42 (both models)", "row order": "return_id ascending", "tie rule": TIE_RULE,
+    "candidate runs": {"logistic_regression": run_id_lr, "decision_tree": run_id_tree},
+    "chosen run": chosen["run_id"], "chosen candidate": chosen_name,
+}
+for k, v in reproduce.items():
+    print(f"{k}: {v}")
+print("All export checks passed:", sorted(p.name for p in OUTPUTS.iterdir()))
